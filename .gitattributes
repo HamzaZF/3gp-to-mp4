@@ -1,0 +1,5 @@
+* text=auto eol=lf
+# Vendored upstream files: keep the exact published bytes.
+lib/** -text
+*.wasm binary
+*.woff2 binary

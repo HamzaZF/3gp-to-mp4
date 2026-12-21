@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; worker-src 'self'; media-src blob:; base-uri 'none'; form-action 'none'; object-src 'none'; require-trusted-types-for 'script'; trusted-types default">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3GP to MP4 converter</title>
+<meta name="description" content="Free 3GP to MP4 video converter that runs entirely in your browser. Your videos are never uploaded.">
+<link rel="stylesheet" href="style.css">
+<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin>
+<script type="module" src="app.js"></script>
+</head>
+<body>
+
+<header class="wrap">
+  <h1>3GP to MP4</h1>
+  <p>Turn old phone videos into MP4s that play anywhere. <b>Everything happens on your device. Your videos are never uploaded.</b></p>
+</header>
+
+<section id="drop" aria-label="Choose videos">
+  <div class="wrap">
+    <p class="big">3GP <span>→</span> MP4</p>
+    <div class="pick">
+      <button class="btn" id="choose" type="button">Choose videos</button>
+      <span class="hint">or drop .3gp / .3g2 files here</span>
+      <input id="file" type="file" accept="video/*,.3gp,.3g2,.3gpp" multiple hidden>
+    </div>
+    <div class="q" role="group" aria-label="Quality">
+      <span>Quality</span>
+      <button type="button" data-crf="27" aria-pressed="false">Smaller</button>
+      <button type="button" data-crf="23" aria-pressed="true">Balanced</button>
+      <button type="button" data-crf="18" aria-pressed="false">Best</button>
+    </div>
+  </div>
+</section>
+
+<section id="work" class="wrap" aria-live="polite">
+  <div id="engine"><span>Converter loads when you pick your first video (about 31 MB, once).</span></div>
+  <ul id="list"></ul>
+</section>
+
+<template id="item-tpl">
+  <li class="item">
+    <div class="r1"><span class="nm"></span><span class="st">Waiting</span></div>
+    <div class="bar"><i></i></div>
+    <p class="meta"></p>
+    <div class="out" hidden>
+      <video controls playsinline preload="metadata"></video>
+      <div class="acts"><button class="btn save" type="button">Save MP4</button><span class="note"></span></div>
+    </div>
+    <button class="x" type="button">Remove</button>
+  </li>
+</template>
+
+<section id="facts" class="wrap" aria-label="Key facts">
+  <ul>
+    <li><strong class="red">0 bytes</strong><span>of your video sent to any server</span></li>
+    <li><strong>31 MB</strong><span>converter download, once per visit, then cached</span></li>
+    <li><strong>H.264 + AAC</strong><span>the MP4 format every phone, computer and TV plays</span></li>
+  </ul>
+</section>
+
+<section id="how" class="wrap">
+  <div>
+    <h2>How it works</h2>
+    <p>This page downloads FFmpeg, the video tool most converters use, and runs it inside your browser. Your video is read, converted and saved on your own device.</p>
+    <p>Most 3GP files from older phones hold H.263 or MPEG-4 video and AMR audio, which modern players can't open. Those get re-encoded. If a file already holds H.264 and AAC, it's simply rewrapped as MP4: instant, with no quality loss.</p>
+  </div>
+  <div>
+    <h2>Check the privacy yourself</h2>
+    <p>Pick a first video so the converter downloads, then switch on airplane mode and convert the rest. If it still works, nothing left your device.</p>
+    <p class="small">Long videos take a while on phones, since your phone's processor does the work. Keep this page open until it finishes.</p>
+  </div>
+</section>
+
+<footer class="wrap">
+  Powered by <a href="https://ffmpeg.org">FFmpeg</a> via <a href="https://github.com/ffmpegwasm/ffmpeg.wasm">ffmpeg.wasm</a> (GPL-2.0-or-later core, MIT wrapper).
+</footer>
+
+</body>
+</html>
