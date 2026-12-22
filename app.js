@@ -149,14 +149,16 @@ async function convert(it) {
     if (!info.v && !info.a) throw new Error("This file doesn't look like a video FFmpeg can read.");
     it.dur = info.dur;
     const vcopy = !info.v || info.v === 'h264';
-    const acopy = !info.a || info.a === 'aac' || info.a === 'mp3';
     const args = ['-hide_banner', '-i', inName, '-map', '0:v:0?', '-map', '0:a:0?'];
     if (info.v) args.push(...(vcopy ? ['-c:v', 'copy'] : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', String(crf), '-pix_fmt', 'yuv420p', '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2']));
-    if (info.a) args.push(...(acopy ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '128k', '-ar', '44100']));
+    // Always re-encode audio: old phones leave gaps in the track, and players
+    // close them up, so sound runs ahead of the picture and ends early.
+    // aresample fills the gaps with silence to keep the original timing.
+    if (info.a) args.push('-af', 'aresample=async=1:first_pts=0', '-c:a', 'aac', '-b:a', '128k', '-ar', '44100');
     args.push('-movflags', '+faststart', '-y', 'out.mp4');
     const src = [info.v && nice(info.v), info.a && nice(info.a)].filter(Boolean).join(' + ');
-    const dst = [info.v && (vcopy ? nice(info.v) : 'H.264'), info.a && (acopy ? nice(info.a) : 'AAC')].filter(Boolean).join(' + ');
-    const how = vcopy && acopy ? 'rewrapping, no quality loss' : 'converting';
+    const dst = [info.v && (vcopy ? nice(info.v) : 'H.264'), info.a && 'AAC'].filter(Boolean).join(' + ');
+    const how = vcopy ? 'keeping the original picture' : 'converting';
     it.li.querySelector('.meta').textContent = fmt(it.file.size) + (info.w ? ' · ' + info.w + '×' + info.h : '') + ' · ' + src + ' → ' + dst;
     setStatus(it, 'Converting… (' + how + ')');
     setProg(it, 1);
