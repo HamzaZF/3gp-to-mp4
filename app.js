@@ -60,16 +60,34 @@ async function getWasm() {
   return wasmURL;
 }
 
+async function startFFmpeg() {
+  const f = new FFmpeg();
+  f.on('log', ({ message }) => onLog(message));
+  try {
+    await f.load({ coreURL: new URL('./lib/core/ffmpeg-core.js', import.meta.url).href, wasmURL: await getWasm() });
+  } catch (e) { f.terminate(); throw e; }
+  return f;
+}
+
+// FFmpeg can crash on a damaged file, and then fails on every later one. Swap in
+// a fresh copy after each video. If that fails (offline), keep the current one.
+async function refreshEngine() {
+  const old = ff;
+  if (!old) return;
+  const fresh = await startFFmpeg().catch(() => null);
+  if (!fresh) return;
+  if (ff !== old) return fresh.terminate();
+  old.terminate();
+  ff = fresh; loading = null;
+}
+
 function engine() {
   if (ff) return Promise.resolve(ff);
   if (!loading) loading = (async () => {
     setEngine('Downloading converter', 'starting…', 0);
-    const w = await getWasm();
+    await getWasm();
     setEngine('Starting converter…');
-    const f = new FFmpeg();
-    f.on('log', ({ message }) => onLog(message));
-    await f.load({ coreURL: new URL('./lib/core/ffmpeg-core.js', import.meta.url).href, wasmURL: w });
-    ff = f;
+    const f = ff = await startFFmpeg();
     setEngine('Converter ready.', 'Works offline from here.');
     return f;
   })().catch(e => {
@@ -96,10 +114,10 @@ function probe(text) {
   const v = /Stream #\S+.*?: Video: (\w+)/.exec(text);
   const a = /Stream #\S+.*?: Audio: (\w+)/.exec(text);
   const res = /Video: .*?, (\d{2,5})x(\d{2,5})/.exec(text);
-  return { dur: d ? secs(d[1], d[2], d[3]) : 0, v: v?.[1] || '', a: a?.[1] || '', w: res?.[1], h: res?.[2] };
+  return { dur: d ? secs(d[1], d[2], d[3]) : 0, v: v?.[1] || '', a: a?.[1] || '', hz: +(/: Audio: .*?, (\d+) Hz/.exec(text)?.[1] || 0), w: res?.[1], h: res?.[2] };
 }
 
-const NAMES = { h263: 'H.263', h264: 'H.264', mpeg4: 'MPEG-4', hevc: 'HEVC', amr_nb: 'AMR', amrnb: 'AMR', amr_wb: 'AMR-WB', amrwb: 'AMR-WB', aac: 'AAC', mp3: 'MP3' };
+const NAMES = { h263: 'H.263', h264: 'H.264', mpeg4: 'MPEG-4', hevc: 'HEVC', amr_nb: 'AMR', amrnb: 'AMR', amr_wb: 'AMR-WB', amrwb: 'AMR-WB', qcelp: 'QCELP', evrc: 'EVRC', aac: 'AAC', mp3: 'MP3' };
 const nice = c => NAMES[c] || c.toUpperCase();
 
 const tpl = $('#item-tpl');
@@ -131,50 +149,86 @@ async function pump() {
   } finally { running = false; }
 }
 
-// Many phones pack several 20 ms AMR frames into each 3GP sample, but FFmpeg
-// decodes only the first one, which loses most of the sound. Rebuild the track
-// as a plain .amr file, one frame after another. Real gaps in the recording
+// Phone voice codecs use 20 ms frames, and many phones pack several into each
+// 3GP sample. FFmpeg decodes only the first one, which loses most of the sound.
+// Rebuild the track as a plain voice file, one frame after another. Real gaps
 // become "no data" frames so the sound stays in step with the picture.
-const AMR = {
-  amr_nb: { magic: '#!AMR\n', sizes: [13, 14, 16, 18, 20, 21, 27, 32, 6, 1, 1, 1, 1, 1, 1, 1] },
-  amr_wb: { magic: '#!AMR-WB\n', sizes: [18, 24, 33, 37, 41, 47, 51, 59, 61, 6, 1, 1, 1, 1, 1, 1] }
+// size: bytes in a frame, from its first byte. quiet: frames that hold no speech.
+const FRAME = 0.02, MIN_GAP = 0.1;
+const ascii = t => new TextEncoder().encode(t);
+const amr = (magic, sizes) => ({
+  file: 'sound.amr', empty: 0x7c, header: () => ascii(magic),
+  size: b => sizes[(b >> 3) & 15], quiet: b => ((b >> 3) & 15) > 8 || (sizes[8] === 6 && ((b >> 3) & 15) === 8)
+});
+const qcp = (guid, sizes) => ({
+  file: 'sound.qcp', empty: 0, header: n => qcpHeader(guid, sizes, n),
+  size: b => sizes[b], quiet: b => b === 0 || b === 14
+});
+const VOICE = {
+  amr_nb: amr('#!AMR\n', [13, 14, 16, 18, 20, 21, 27, 32, 6, 1, 1, 1, 1, 1, 1, 1]),
+  amr_wb: amr('#!AMR-WB\n', [18, 24, 33, 37, 41, 47, 51, 59, 61, 6, 1, 1, 1, 1, 1, 1]),
+  qcelp: qcp('416d7f5e15b1d011ba9100805fb4b97e', { 0: 1, 1: 4, 2: 8, 3: 17, 4: 35, 14: 1 }),
+  evrc: qcp('8dd489e67690b54691ef736a5100ceb4', { 0: 1, 1: 3, 2: 6, 3: 11, 4: 23, 14: 1 })
 };
-const FRAME = 0.02, MIN_GAP = 0.1, NO_DATA = 0x7c;
 
-async function unpackAmr(f, inName, codec, dur) {
-  const { magic, sizes } = AMR[codec];
-  const code = await f.exec(['-hide_banner', '-i', inName,
-    '-map', '0:a:0', '-c', 'copy', '-f', 'amr', '-y', 'packed.amr',
-    '-map', '0:a:0', '-c', 'copy', '-f', 'framecrc', '-y', 'packets.txt']);
-  if (code !== 0) throw new Error(lastError() || 'Could not read the sound in this file.');
-  const raw = await f.readFile('packed.amr');
-  const table = await f.readFile('packets.txt', 'utf8');
-  const tb = /^#tb 0: (\d+)\/(\d+)/m.exec(table);
-  const unit = tb ? tb[1] / tb[2] : 1 / 8000;
-  const maxFrames = Math.ceil((dur || 0) / FRAME) + 50;
-  const out = [new TextEncoder().encode(magic)];
-  let pos = magic.length, frames = 0;
-  for (const line of table.split('\n')) {
+function qcpHeader(guid, sizes, dataSize) {
+  const h = new Uint8Array(194), v = new DataView(h.buffer);
+  h.set(ascii('RIFF')); v.setUint32(4, 186 + dataSize, true);
+  h.set(ascii('QLCMfmt '), 8); v.setUint32(16, 150, true); h[20] = 1;
+  h.set(guid.match(/../g).map(x => parseInt(x, 16)), 22);
+  v.setUint16(38, 2, true);
+  v.setUint16(120, 13000, true);
+  v.setUint16(124, 160, true); v.setUint16(126, 8000, true); v.setUint16(128, 16, true);
+  const rates = Object.entries(sizes);
+  v.setUint32(130, rates.length, true);
+  rates.forEach(([rate, size], i) => { h[134 + 2 * i] = size - 1; h[135 + 2 * i] = rate; });
+  h.set(ascii('vrat'), 170); v.setUint32(174, 8, true); v.setUint32(178, 1, true);
+  h.set(ascii('data'), 186); v.setUint32(190, dataSize, true);
+  return h;
+}
+
+// Packet times, lengths (s) and sizes of the first video and audio stream.
+async function readPackets(f, inName, info) {
+  const maps = [info.v && '0:v:0', info.a && '0:a:0'].filter(Boolean);
+  await f.exec(['-hide_banner', '-i', inName, ...maps.flatMap(m => ['-map', m]), '-c', 'copy', '-f', 'framecrc', '-y', 'packets.txt']);
+  const streams = maps.map(() => []), unit = [];
+  for (const line of (await f.readFile('packets.txt', 'utf8')).split('\n')) {
+    const tb = /^#tb (\d+): (\d+)\/(\d+)/.exec(line);
+    if (tb) unit[tb[1]] = tb[2] / tb[3];
     if (!line || line[0] === '#') continue;
-    const [, , pts, , size] = line.split(',').map(Number);
-    const end = Math.min(pos + size, raw.length);
-    const gap = pts * unit - frames * FRAME;
+    const [i, , pts, dur, size] = line.split(',').map(Number);
+    streams[i].push({ at: pts * unit[i], dur: dur * unit[i], size });
+  }
+  return { video: info.v ? streams[0] : [], audio: info.a ? streams.at(-1) : [] };
+}
+
+async function unpackVoice(f, inName, voice, packets, dur) {
+  if (await f.exec(['-hide_banner', '-i', inName, '-map', '0:a:0', '-c', 'copy', '-f', 'data', '-y', 'packed.bin']) !== 0) throw new Error(lastError());
+  const raw = await f.readFile('packed.bin');
+  const maxFrames = Math.ceil((dur || 0) / FRAME) + 50;
+  const out = [];
+  let pos = 0, frames = 0, quiet = 0, missing = 0;
+  for (const p of packets) {
+    const end = Math.min(pos + p.size, raw.length);
+    const gap = p.at - frames * FRAME;
     if (gap >= MIN_GAP) {
       const n = Math.min(Math.round(gap / FRAME), Math.max(0, maxFrames - frames));
-      out.push(new Uint8Array(n).fill(NO_DATA));
-      frames += n;
+      out.push(new Uint8Array(n).fill(voice.empty));
+      frames += n; missing += n;
     }
     const start = pos;
     while (pos < end) {
-      const len = sizes[(raw[pos] >> 3) & 15];
-      if (pos + len > end) break;
+      const len = voice.size(raw[pos]);
+      if (!len || pos + len > end) break;
+      if (voice.quiet(raw[pos])) { quiet++; if (len === 1) raw[pos] = voice.empty; }
       pos += len; frames++;
     }
     out.push(raw.subarray(start, pos));
     pos = end;
   }
-  await f.writeFile('sound.amr', new Uint8Array(await new Blob(out).arrayBuffer()));
-  return 'sound.amr';
+  const size = out.reduce((n, x) => n + x.length, 0);
+  await f.writeFile(voice.file, new Uint8Array(await new Blob([voice.header(size), ...out]).arrayBuffer()));
+  return { file: voice.file, seconds: (frames - quiet - missing) * FRAME, missing: missing * FRAME };
 }
 
 async function convert(it) {
@@ -195,24 +249,44 @@ async function convert(it) {
     if (!info.v && !info.a) throw new Error("This file doesn't look like a video FFmpeg can read.");
     it.dur = info.dur;
     const vcopy = !info.v || info.v === 'h264';
-    const amr = AMR[info.a] ? await unpackAmr(f, inName, info.a, info.dur) : null;
-    const args = ['-hide_banner', '-i', inName, ...(amr ? ['-i', amr] : []), '-map', '0:v:0?', '-map', amr ? '1:a:0' : '0:a:0?'];
-    if (info.v) args.push(...(vcopy ? ['-c:v', 'copy'] : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', String(crf), '-pix_fmt', 'yuv420p', '-vsync', 'vfr', '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2']));
-    // Always re-encode audio: old phones leave gaps in the track, and players
-    // close them up, so sound runs ahead of the picture and ends early.
-    // aresample fills the gaps with silence to keep the original timing.
-    if (info.a) args.push('-af', 'aresample=async=1:first_pts=0', '-c:a', 'aac', '-b:a', '128k', '-ar', '44100');
-    args.push('-movflags', '+faststart', '-y', 'out.mp4');
+    const packets = await readPackets(f, inName, info);
+    const notes = [];
+    let voice = null, sound = !!info.a;
+    if (VOICE[info.a]) {
+      try { voice = await unpackVoice(f, inName, VOICE[info.a], packets.audio, info.dur); }
+      catch { if (!info.v) throw new Error('The sound in this file could not be read.'); sound = false; }
+    }
+    // Always re-encode audio. aresample fills gaps with silence, otherwise
+    // players close them up and the sound runs ahead of the picture. astats
+    // reports how much sound was really decoded, to catch losses below.
+    const command = withSound => {
+      const args = ['-hide_banner', '-i', inName, ...(withSound && voice ? ['-i', voice.file] : [])];
+      if (info.v) args.push('-map', '0:v:0', ...(vcopy ? ['-c:v', 'copy'] : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', String(crf), '-pix_fmt', 'yuv420p', '-vsync', 'vfr', '-enc_time_base', '-1', '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2']));
+      if (withSound) args.push('-map', voice ? '1:a:0' : '0:a:0', '-af', 'astats=measure_perchannel=none,aresample=async=1:first_pts=0', '-c:a', 'aac', '-b:a', '128k', '-ar', '44100');
+      return [...args, '-movflags', '+faststart', '-y', 'out.mp4'];
+    };
     const src = [info.v && nice(info.v), info.a && nice(info.a)].filter(Boolean).join(' + ');
-    const dst = [info.v && (vcopy ? nice(info.v) : 'H.264'), info.a && 'AAC'].filter(Boolean).join(' + ');
+    const dst = [info.v && (vcopy ? nice(info.v) : 'H.264'), sound && 'AAC'].filter(Boolean).join(' + ');
     const how = vcopy ? 'keeping the original picture' : 'converting';
     it.li.querySelector('.meta').textContent = fmt(it.file.size) + (info.w ? ' · ' + info.w + '×' + info.h : '') + ' · ' + src + ' → ' + dst;
     setStatus(it, 'Converting… (' + how + ')');
     setProg(it, 1);
     logs = [];
-    const code = await f.exec(args);
+    let code = await f.exec(command(sound));
+    if (code !== 0 && sound && info.v && it.state === 'run') { sound = false; logs = []; code = await f.exec(command(false)); }
     if (code !== 0) throw new Error(lastError() || 'FFmpeg could not convert this file.');
     const data = await f.readFile('out.mp4');
+    if (info.a && !sound) notes.push('The sound in this file could not be read, so this MP4 is silent.');
+    if (sound) {
+      const n = /Number of samples: (\d+)/.exec(logs.join('\n')), hz = info.hz;
+      const expected = voice ? voice.seconds : packets.audio.reduce((t, p) => t + p.dur, 0);
+      if (voice?.missing || (hz && (n ? n[1] / hz : 0) < expected * 0.95 - 0.1)) notes.push('Part of the sound is missing or damaged in the original. Those moments are silent.');
+    }
+    if (info.v) {
+      const shown = +([...logs.join('\n').matchAll(/frame=\s*(\d+)/g)].at(-1)?.[1] || 0);
+      if (shown < packets.video.length * 0.95 - 2) notes.push('Some pictures are damaged in the original and were skipped.');
+    }
+    it.li.querySelector('.note').textContent = notes.join(' ');
     it.blob = new Blob([data], { type: 'video/mp4' });
     it.url = URL.createObjectURL(it.blob);
     it.state = 'done';
@@ -228,11 +302,12 @@ async function convert(it) {
     if (it.state === 'cancel') return;
     it.state = 'fail';
     setStatus(it, 'Failed', 'bad');
-    it.li.querySelector('.meta').textContent = e?.message || String(e);
+    const msg = e?.message || String(e);
+    it.li.querySelector('.meta').textContent = /RuntimeError|Aborted|FS error/i.test(msg) ? 'This file is damaged, or it is not a video.' : msg;
     it.li.querySelector('.x').textContent = 'Remove';
   } finally {
     current = null;
-    if (ff) { for (const n of [inName, 'packed.amr', 'packets.txt', 'sound.amr', 'out.mp4']) await ff.deleteFile(n).catch(() => {}); }
+    await refreshEngine();
   }
 }
 
