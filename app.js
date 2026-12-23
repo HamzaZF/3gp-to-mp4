@@ -131,6 +131,52 @@ async function pump() {
   } finally { running = false; }
 }
 
+// Many phones pack several 20 ms AMR frames into each 3GP sample, but FFmpeg
+// decodes only the first one, which loses most of the sound. Rebuild the track
+// as a plain .amr file, one frame after another. Real gaps in the recording
+// become "no data" frames so the sound stays in step with the picture.
+const AMR = {
+  amr_nb: { magic: '#!AMR\n', sizes: [13, 14, 16, 18, 20, 21, 27, 32, 6, 1, 1, 1, 1, 1, 1, 1] },
+  amr_wb: { magic: '#!AMR-WB\n', sizes: [18, 24, 33, 37, 41, 47, 51, 59, 61, 6, 1, 1, 1, 1, 1, 1] }
+};
+const FRAME = 0.02, MIN_GAP = 0.1, NO_DATA = 0x7c;
+
+async function unpackAmr(f, inName, codec, dur) {
+  const { magic, sizes } = AMR[codec];
+  const code = await f.exec(['-hide_banner', '-i', inName,
+    '-map', '0:a:0', '-c', 'copy', '-f', 'amr', '-y', 'packed.amr',
+    '-map', '0:a:0', '-c', 'copy', '-f', 'framecrc', '-y', 'packets.txt']);
+  if (code !== 0) throw new Error(lastError() || 'Could not read the sound in this file.');
+  const raw = await f.readFile('packed.amr');
+  const table = await f.readFile('packets.txt', 'utf8');
+  const tb = /^#tb 0: (\d+)\/(\d+)/m.exec(table);
+  const unit = tb ? tb[1] / tb[2] : 1 / 8000;
+  const maxFrames = Math.ceil((dur || 0) / FRAME) + 50;
+  const out = [new TextEncoder().encode(magic)];
+  let pos = magic.length, frames = 0;
+  for (const line of table.split('\n')) {
+    if (!line || line[0] === '#') continue;
+    const [, , pts, , size] = line.split(',').map(Number);
+    const end = Math.min(pos + size, raw.length);
+    const gap = pts * unit - frames * FRAME;
+    if (gap >= MIN_GAP) {
+      const n = Math.min(Math.round(gap / FRAME), Math.max(0, maxFrames - frames));
+      out.push(new Uint8Array(n).fill(NO_DATA));
+      frames += n;
+    }
+    const start = pos;
+    while (pos < end) {
+      const len = sizes[(raw[pos] >> 3) & 15];
+      if (pos + len > end) break;
+      pos += len; frames++;
+    }
+    out.push(raw.subarray(start, pos));
+    pos = end;
+  }
+  await f.writeFile('sound.amr', new Uint8Array(await new Blob(out).arrayBuffer()));
+  return 'sound.amr';
+}
+
 async function convert(it) {
   current = it; it.state = 'run';
   it.li.querySelector('.x').textContent = 'Stop';
@@ -149,8 +195,9 @@ async function convert(it) {
     if (!info.v && !info.a) throw new Error("This file doesn't look like a video FFmpeg can read.");
     it.dur = info.dur;
     const vcopy = !info.v || info.v === 'h264';
-    const args = ['-hide_banner', '-i', inName, '-map', '0:v:0?', '-map', '0:a:0?'];
-    if (info.v) args.push(...(vcopy ? ['-c:v', 'copy'] : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', String(crf), '-pix_fmt', 'yuv420p', '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2']));
+    const amr = AMR[info.a] ? await unpackAmr(f, inName, info.a, info.dur) : null;
+    const args = ['-hide_banner', '-i', inName, ...(amr ? ['-i', amr] : []), '-map', '0:v:0?', '-map', amr ? '1:a:0' : '0:a:0?'];
+    if (info.v) args.push(...(vcopy ? ['-c:v', 'copy'] : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', String(crf), '-pix_fmt', 'yuv420p', '-vsync', 'vfr', '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2']));
     // Always re-encode audio: old phones leave gaps in the track, and players
     // close them up, so sound runs ahead of the picture and ends early.
     // aresample fills the gaps with silence to keep the original timing.
@@ -185,7 +232,7 @@ async function convert(it) {
     it.li.querySelector('.x').textContent = 'Remove';
   } finally {
     current = null;
-    if (ff) { for (const n of [inName, 'out.mp4']) await ff.deleteFile(n).catch(() => {}); }
+    if (ff) { for (const n of [inName, 'packed.amr', 'packets.txt', 'sound.amr', 'out.mp4']) await ff.deleteFile(n).catch(() => {}); }
   }
 }
 
